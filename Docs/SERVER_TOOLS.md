@@ -136,6 +136,31 @@ Replacement archives are private tar files under `/srv/sites/SITE/backup/`;
 including untracked files, but are not a full site/database backup. Preserve
 these archives until you have reviewed the result. They may contain sensitive data.
 
+For an incomplete plugin or theme Git baseline, use an explicit manual command:
+
+```sh
+wp-update apply example.com --scope plugin:demo --policy latest --allow-untracked-release-files
+```
+
+This option requires only untracked files in the target. Tracked edits, deletions,
+staged changes, and Gitlinks are refused. The full installed directory must match
+the official package for its current version. This includes ignored files and PHP
+files in language directories. Missing, extra, or different files stop the update.
+An unavailable current package also stops it. This is a release comparison, not
+an independent author signature. No special trust is given to `languages/`.
+
+The tool archives the original directory and checks the source again before
+replacement. It verifies the target release, activation status, health, and scope
+before one final commit. It creates no intermediate baseline commit. A later
+failure can leave the component updated but uncommitted. Read the installed
+version and saved archive path in the report before retrying. Ignore rules still
+apply to new files. Unrelated staged changes remain untouched.
+
+Use this option only with manual `apply` for one `plugin:SLUG` or `theme:SLUG`.
+Do not combine it with `--allow-dirty-target`. Scheduled updates still require
+clean Git. If there is no eligible update, use the separate reinstall workflow;
+this option does not accept or commit a baseline by itself.
+
 For dirty replacements and reinstalls, an exact WordPress.org release package
 must be available. Original files are archived before installation. The installed
 tree must match the official package exactly, without extra files or symlinks.

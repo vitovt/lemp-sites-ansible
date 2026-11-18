@@ -48,6 +48,8 @@ Policy:
   latest         Permit the latest available version, including major updates."""
 SAFETY = """Safety options (manual apply only):
   --skip-backup-check    Skip today's completed-backup check. No backup is created.
+  --allow-untracked-release-files
+                        Verify the installed plugin/theme release before adopting untracked files.
   --allow-dirty-target   Permit local edits in the update target to be overwritten.
                         Archive original files; commit only verified replacements.
   --no-maintenance      Do not enable the hosting maintenance gate.
@@ -183,7 +185,7 @@ def error_hints(s, reason):
     if 'not clean' in reason or 'target has local changes' in reason:
         return [inspect, "Commit only reviewed changes, or save them outside the update target before retrying.",
                 "For intentional target edits, use manual apply with --allow-dirty-target. "
-                "The target can be overwritten and will not be committed automatically. Automatic mode requires clean Git."]
+                "For plugins/themes, originals are archived and only a verified replacement is committed. Dirty core is not committed automatically. Automatic mode requires clean Git."]
     if 'Cannot safely inspect Git path' in reason:
         return [inspect, "Inspect the named path and its Git entry with git ls-files --stage. "
                 "Regular files, directories, and symbolic links are supported. Do not delete or untrack code to bypass this check."]
@@ -564,6 +566,48 @@ def target_dirty(s, paths):
     return bool(git(s, 'status', '--porcelain=v1', '--', *paths).stdout)
 
 
+def dirty_details(s, kind, name):
+    target = f'wp-content/{kind}s/{name}'
+    output = getattr(git(s, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--', target), 'stdout', '') or ''
+    lines = []
+    records = output.split('\0')
+    counts = dict(modified=0, deleted=0, staged=0, untracked=0)
+    i = 0
+    while i < len(records):
+        row = records[i]
+        i += 1
+        if not row:
+            continue
+        status, path = row[:2], row[3:]
+        label = 'untracked' if status == '??' else 'staged' if status[0] != ' ' else 'deleted' if status[1] == 'D' else 'modified'
+        counts[label] += 1
+        lines.append('INFO ' + label + ': ' + repr(path))
+        if 'R' in status or 'C' in status:
+            i += 1
+    summary = ['INFO Target Git changes: ' + ' '.join(f'{key}={value}' for key, value in counts.items())] if lines else []
+    return summary + lines[:10] + ([f'INFO {len(lines) - 10} more changed paths; inspect the full Git status'] if len(lines) > 10 else [])
+
+
+def verify_untracked_source(s, kind, name, version, expected=None):
+    target = f'wp-content/{kind}s/{name}'
+    # Inspect index and worktree separately: opposite edits can cancel in diff HEAD.
+    if (git(s, 'diff', '--cached', '--name-only', 'HEAD', '--', target).stdout or
+            git(s, 'diff', '--name-only', '--', target).stdout):
+        raise RuntimeError('Untracked release files require no tracked edits, deletions, or staged changes in the target')
+    entries = git(s, 'ls-files', '--stage', '-z', '--', target).stdout.split('\0')
+    if any(entry.startswith('160000 ') for entry in entries):
+        raise RuntimeError('Untracked release files do not support Gitlinks inside the selected component; review the nested repository')
+    untracked = git(s, 'ls-files', '--others', '--exclude-standard', '-z', '--', target).stdout
+    if not untracked:
+        raise RuntimeError('No untracked release files found; inspect the target and external translation changes')
+    installed = wp(s, kind, 'get', name, '--field=version').stdout.strip()
+    if installed != version:
+        raise RuntimeError(f'Installed source version changed: expected {version}, got {installed}')
+    manifest = expected if expected is not None else release_manifest(kind, name, version)
+    verify_manifest(s, kind, name, manifest)
+    return manifest
+
+
 def commit_paths(s, paths, message):
     root = s['base'] / 'owner-tmp'
     fd, name = tempfile.mkstemp(prefix='wp-update-index-', dir=root)
@@ -802,7 +846,9 @@ def component_hints(s, kind, name, action='apply'):
         'HINT Inspect installed component: ' + shlex.join(['wp-site', 'git', domain, 'ls-files', '--', target]),
         *(['HINT Check WordPress.org file checksums: ' + shlex.join(['wp-site', 'check', domain, 'plugins', name])] if kind == 'plugin' else []),
         'HINT Review tracked and untracked files: ' + shlex.join(['wp-site', 'git', domain, 'status', '--short', '--', target]),
-        'HINT Review staged and unstaged edits: ' + shlex.join(['wp-site', 'git', domain, 'diff', 'HEAD', '--', target]),
+        'HINT Review combined changes from HEAD: ' + shlex.join(['wp-site', 'git', domain, 'diff', 'HEAD', '--', target]),
+        'HINT Review staged edits: ' + shlex.join(['wp-site', 'git', domain, 'diff', '--cached', '--', target]),
+        'HINT Review unstaged edits: ' + shlex.join(['wp-site', 'git', domain, 'diff', '--', target]),
         'HINT After review, replace local edits (original files will be archived): ' + shlex.join(
             ['wp-update', action, domain, '--scope', f'{kind}:{name}',
              *(['--policy', 'latest'] if action == 'apply' else []), '--allow-dirty-target']),
@@ -869,12 +915,14 @@ def verify_manifest(s, kind, name, expected):
         raise RuntimeError('Installed target is a symbolic link')
     for path in root.rglob('*'):
         if path.is_symlink() or not (path.is_file() or path.is_dir()):
-            raise RuntimeError('Installed target contains a symbolic link or special file')
+            raise RuntimeError('Installed target contains a symbolic link or special file: ' + repr(path.relative_to(root).as_posix()))
         if path.is_file():
             actual[path.relative_to(root).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
     if actual != expected:
         differences = sorted(key for key in actual.keys() | expected.keys() if actual.get(key) != expected.get(key))
-        raise RuntimeError('Installed files differ from the official package: ' + ', '.join(differences[:10]))
+        raise RuntimeError('Installed files differ from the official package: ' + ', '.join(
+            ('extra: ' if key not in expected else 'missing: ' if key not in actual else 'content mismatch: ') + repr(key)
+            for key in differences[:10]))
 
 
 def apply(s, args):
@@ -914,11 +962,17 @@ def apply(s, args):
                     lines.append(f'SKIP {kind}:{name}: source checksum is unavailable or does not match')
                     continue
             dirty = target_dirty(s, paths)
-            if dirty and (args.automatic or not args.allow_dirty_target):
+            adopt = bool(getattr(args, 'allow_untracked_release_files', False))
+            if dirty and (args.automatic or not (args.allow_dirty_target or adopt)):
                 lines.append(f'SKIP {kind}:{name}: target has local changes')
+                if kind != 'core':
+                    lines.extend(dirty_details(s, kind, name))
+                    lines.append('HINT If only untracked official release files are present, verify and update with: ' + shlex.join(['wp-update', 'apply', s['domain'], '--scope', f'{kind}:{name}', '--policy', args.policy, '--allow-untracked-release-files']))
                 lines.extend(component_hints(s, kind, name, 'reinstall' if reinstall else 'apply'))
                 failed = True
                 continue
+            if dirty and adopt and kind != 'core':
+                lines.extend(dirty_details(s, kind, name))
             before = file_state(s)
             if not args.no_maintenance and not marker.exists():
                 marker.write_text('managed update\n')
@@ -929,6 +983,12 @@ def apply(s, args):
             try:
                 if owned_marker:
                     marker.chmod(0o644)
+                source_manifest = None
+                if dirty and adopt:
+                    stage = 'source-verification'
+                    source_manifest = verify_untracked_source(s, kind, name, old)
+                    lines.append(f'VERIFIED {kind}:{name}: all files match installed release {old}; incomplete Git baseline')
+                    lines.append('INFO Verified untracked release files will be included in the final update commit; no baseline commit is created')
                 verified_replacement = kind != 'core' and (dirty or reinstall)
                 manifest = release_manifest(kind, name, new) if verified_replacement else None
                 if verified_replacement:
@@ -949,6 +1009,9 @@ def apply(s, args):
                     command_args.append('--minor')
                 if verified_replacement:
                     command_args = [kind, 'install', name, '--version=' + new, '--force']
+                if source_manifest is not None:
+                    stage = 'source-verification'
+                    verify_untracked_source(s, kind, name, old, source_manifest)
                 stage = 'install' if verified_replacement else 'update'
                 wp(s, *command_args)
                 stage = 'verify-package'
@@ -1026,6 +1089,14 @@ def apply(s, args):
                     lines.append('HINT Inside that shell run: wp core version --extra; wp core verify-checksums; git status --short; git diff HEAD --stat')
                     if stage == 'update-db':
                         lines.append('HINT Failed command was wp core update-db. Review the private diagnostic before retrying this database-changing command.')
+                if kind != 'core':
+                    lines.append(f'HINT No baseline commit was created. Review the SAVED archive, if listed; no automatic rollback was performed.')
+                    try:
+                        current = wp(s, kind, 'get', name, '--field=version', check=False)
+                        if current.returncode == 0:
+                            lines.append(f'INFO Installed {kind}:{name} version after failure: {current.stdout.strip()}')
+                    except Exception:
+                        lines.append('HINT Could not read the installed version; inspect the component before retrying.')
                 lines.extend(component_hints(s, kind, name, 'reinstall' if reinstall else 'apply') if kind != 'core' else [])
                 failed = True
                 break
@@ -1082,8 +1153,13 @@ def main(argv):
     parser.add_argument('--all-sites', action='store_true')
     parser.add_argument('--skip-backup-check', action='store_true')
     parser.add_argument('--allow-dirty-target', action='store_true')
+    parser.add_argument('--allow-untracked-release-files', action='store_true')
     parser.add_argument('--no-maintenance', action='store_true')
     args = parser.parse_args(argv)
+    if args.allow_untracked_release_files and (args.action != 'apply' or not args.scope or
+            not re.fullmatch(r'(plugin|theme):[a-z0-9][a-z0-9_-]*', args.scope) or
+            args.automatic or args.all_sites or args.allow_dirty_target):
+        parser.error('--allow-untracked-release-files requires manual apply with one plugin:SLUG or theme:SLUG; do not combine with --allow-dirty-target')
     if args.action == 'translations' and (args.scope or args.policy or args.automatic or args.all_sites or args.allow_dirty_target or args.no_maintenance):
         parser.error('translations accepts one SITE and optional --skip-backup-check; do not supply scope, policy, automatic or overwrite options')
     if args.action == 'reinstall' and (not args.scope or not re.fullmatch(r'(plugin|theme):[a-z0-9][a-z0-9_-]*', args.scope) or args.policy or args.automatic or args.all_sites):

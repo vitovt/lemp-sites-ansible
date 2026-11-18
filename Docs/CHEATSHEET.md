@@ -331,6 +331,21 @@ legacy name on the same site. Do not replace `site_defaults` to tune a server;
 use `php_fpm_defaults` instead. The built-in legacy defaults use `null` to
 inherit the resolved server values. Explicit legacy values still override them.
 
+### Update a plugin with untracked release files
+
+Inspect the target first:
+
+```sh
+wp-site git example.com status --short -- wp-content/plugins/demo
+wp-site check example.com plugins demo
+wp-update apply example.com --scope plugin:demo --policy latest --allow-untracked-release-files
+```
+
+The last command compares the full installed tree with its current official
+release. It refuses local patches, staged target files, and unknown extra files.
+It saves originals before replacement. Only the verified final update is
+committed. No baseline commit is made before the update.
+
 ## 6. Make a backup outside the schedule
 
 - [ ] Connect to the server as an administrator.
