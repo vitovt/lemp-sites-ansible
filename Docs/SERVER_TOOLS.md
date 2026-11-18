@@ -151,6 +151,12 @@ are excluded. A replacement matching HEAD needs no new commit. Verification
 failure means no automatic commit; files may already have changed. There is no
 automatic rollback. The maintenance gate created by this run is removed.
 
+The scope check snapshots Git-visible files and Gitlink directories (submodules).
+For each Gitlink, it checks the worktree contents, including untracked and ignored
+files. It excludes `.git` metadata and does not follow symbolic links or run
+commands in the nested repository. A change outside the selected component stops
+the update before an automatic commit. Unsupported file types report their path.
+
 Batch runs end with `SUMMARY` and `NEEDS ATTENTION`, listing held components,
 versions outside the selected policy, dirty targets, failures, and components
 not attempted after an earlier failure. Review commands and targeted retry

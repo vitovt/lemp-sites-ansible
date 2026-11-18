@@ -171,5 +171,5 @@ class TranslationTests(unittest.TestCase):
         (self.root / 'wp-includes/version.php').unlink()
         (self.root / 'wp-includes').rmdir()
         (self.root / 'wp-includes').symlink_to(outside, target_is_directory=True)
-        with self.assertRaises(OSError):
+        with self.assertRaisesRegex(RuntimeError, 'wp-includes/version.php'):
             module.file_state(self.site)

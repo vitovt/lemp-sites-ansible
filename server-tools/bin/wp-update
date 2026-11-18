@@ -184,6 +184,9 @@ def error_hints(s, reason):
         return [inspect, "Commit only reviewed changes, or save them outside the update target before retrying.",
                 "For intentional target edits, use manual apply with --allow-dirty-target. "
                 "The target can be overwritten and will not be committed automatically. Automatic mode requires clean Git."]
+    if 'Cannot safely inspect Git path' in reason:
+        return [inspect, "Inspect the named path and its Git entry with git ls-files --stage. "
+                "Regular files, directories, and symbolic links are supported. Do not delete or untrack code to bypass this check."]
     if 'held:' in reason:
         component = re.search(r'(plugin|theme):([a-z0-9][a-z0-9_-]*): held:', reason)
         kind, name = component.groups() if component else ('plugin', 'PLUGIN')
@@ -482,6 +485,34 @@ def translation_paths(s, kind, name):
     return sorted(path for path in visible_paths(s) if re.fullmatch(pattern, path))
 
 
+def fingerprint_entry(directory, name, path):
+    """Read one entry through pinned directory descriptors. Never follow links."""
+    info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    if stat.S_ISLNK(info.st_mode):
+        return ('link', os.readlink(name, dir_fd=directory))
+    is_directory = stat.S_ISDIR(info.st_mode)
+    if not is_directory and not stat.S_ISREG(info.st_mode):
+        raise RuntimeError('Cannot safely inspect Git path (unsupported file type): ' + repr(path))
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    if is_directory:
+        flags |= os.O_DIRECTORY
+    descriptor = os.open(name, flags, dir_fd=directory)
+    try:
+        opened = os.fstat(descriptor)
+        if is_directory:
+            # Gitlinks hide their worktree from the outer git ls-files. Include
+            # all worktree entries, even ignored files, but never Git metadata.
+            return ('directory', tuple(
+                (child, fingerprint_entry(descriptor, child, path + '/' + child))
+                for child in sorted(os.listdir(descriptor)) if child != '.git'))
+        if not stat.S_ISREG(opened.st_mode):
+            raise RuntimeError('Cannot safely inspect Git path (file type changed): ' + repr(path))
+        with os.fdopen(descriptor, 'rb', closefd=False) as stream:
+            return ('file', bool(opened.st_mode & stat.S_IXUSR), hashlib.file_digest(stream, 'sha256').hexdigest())
+    finally:
+        os.close(descriptor)
+
+
 def fingerprint(root, path):
     parts = Path(path).parts
     if not parts or Path(path).is_absolute() or any(part in ('.', '..', '.git') for part in parts):
@@ -492,17 +523,11 @@ def fingerprint(root, path):
             child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
             os.close(directory)
             directory = child
-        info = os.stat(parts[-1], dir_fd=directory, follow_symlinks=False)
-        if stat.S_ISLNK(info.st_mode):
-            return ('link', os.readlink(parts[-1], dir_fd=directory))
-        descriptor = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-        with os.fdopen(descriptor, 'rb') as stream:
-            info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode):
-                raise RuntimeError('Cannot safely inspect Git path: ' + repr(path))
-            return ('file', bool(info.st_mode & stat.S_IXUSR), hashlib.file_digest(stream, 'sha256').hexdigest())
+        return fingerprint_entry(directory, parts[-1], path)
     except FileNotFoundError:
         return ('missing',)
+    except OSError as exc:
+        raise RuntimeError('Cannot safely inspect Git path ' + repr(path) + ': ' + exc.strerror) from exc
     finally:
         os.close(directory)
 
@@ -511,7 +536,8 @@ def file_state(s):
     """Fingerprint Git-visible bytes, execute bits, links, and index entries.
 
     Porcelain status alone misses a second edit to an already dirty file.
-    Ignored data remains the monitor's responsibility. Never execute site code.
+    Directory entries include Gitlink worktrees without their .git metadata.
+    Other ignored data remains the monitor's responsibility. Never execute site code.
     """
     stages = {}
     for entry in git(s, 'ls-files', '--stage', '-z').stdout.split('\0'):
