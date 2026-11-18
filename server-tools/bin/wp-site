@@ -3,6 +3,8 @@
 import argparse
 import builtins
 import copy
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -297,19 +299,13 @@ def parse(argv):
         s = site(choose_site(args.site))
         authorized(s)
         if args.area == 'plugins':
-            rows, result = mismatches(s)
-            policy = load(s['base'])
-            for row in rows:
-                if args.component and row.get('plugin_name') != args.component:
-                    continue
-                accepted = allowed_mismatch(s['base'], policy, row)
-                print(('ACCEPTED ' if accepted else 'FAIL ') + f'{row.get("plugin_name")} {row.get("file")}: {row.get("message")}')
-            summary = check_plugins(s['base'], s['SITE_USER'], s['PHP_VERSION'], '/usr/local/bin/wp')
-            for line in result.stderr.splitlines():
-                if 'Could not retrieve the checksums for version ' in line:
-                    print('UNAVAILABLE ' + line.removeprefix('Warning: '))
-                elif summary.startswith('FAIL') and line.startswith('Error:'):
-                    print(line, file=sys.stderr)
+            if args.component and not SLUG.fullmatch(args.component):
+                raise ValueError('Invalid plugin slug')
+            with contextlib.redirect_stdout(io.StringIO()) as details:
+                summary = check_plugins(s['base'], s['SITE_USER'], s['PHP_VERSION'], '/usr/local/bin/wp',
+                                        component=args.component, details=True)
+            for line in details.getvalue().splitlines():
+                print(line)
             print(summary)
             return int(summary.startswith('FAIL'))
         with subprocess.Popen(['/usr/local/sbin/wp-monitor', '--check', s['domain']],

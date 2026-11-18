@@ -39,6 +39,15 @@ class HelperTests(unittest.TestCase):
         self.assertIn('\033[32mPASS example permissions', output.getvalue())
         self.assertIn('\033[31mFAIL example http_home', output.getvalue())
 
+    def test_plugin_check_passes_exact_slug_to_single_checker(self):
+        site = dict(base=Path('/fixture'), SITE_USER='fixture', PHP_VERSION='8.4')
+        with patch.object(helper, 'site', return_value=site), patch.object(helper, 'authorized'), \
+             patch.object(helper, 'check_plugins', return_value='PASS plugin_checksums: 1 verified') as check, \
+             patch.object(helper, 'mismatches') as broad, patch.object(helper.sys, 'stdout', io.StringIO()):
+            self.assertEqual(helper.parse(['check', 'specific.example', 'plugins', 'demo']), 0)
+        self.assertEqual(check.call_args.kwargs, {'component': 'demo', 'details': True})
+        broad.assert_not_called()
+
     def test_terminal_colors_follow_update_conventions(self):
         for prefix, color in [('FAIL', '31'), ('PASS', '32'), ('ACCEPTED', '32'),
                               ('UNAVAILABLE', '33'), ('Usage:', '1;36')]:
