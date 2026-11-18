@@ -96,6 +96,33 @@ class TranslationTests(unittest.TestCase):
         self.assertEqual((self.root / 'wp-content/languages/plugins/akismet-ru_RU.po').read_text(), 'local patch')
         self.assertFalse((self.base / 'conf/maintenance').exists())
 
+    def test_commit_updates_tracked_ignored_translations_without_force_adding_new_files(self):
+        self.write('.gitignore', '# original policy\n')
+        self.git('add', '.gitignore')
+        self.git('-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'ignore baseline')
+        self.write('.gitignore', '/wp-content/languages/\n')
+        self.write('wp-content/languages/ru_RU.po', 'updated tracked translation')
+        removed = 'wp-content/languages/admin-ru_RU.po'
+        self.write(removed, 'old admin translation')
+        self.git('add', '-f', removed)
+        self.git('-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'admin baseline')
+        (self.root / removed).unlink()
+        self.write('wp-content/languages/uk.mo', 'new ignored translation')
+        self.write('outside.txt', 'unrelated staged patch')
+        self.git('add', 'outside.txt')
+        staged = self.git('ls-files', '--stage', 'outside.txt')
+        self.write('wp-includes/version.php', 'new core')
+        self.write('wp-includes/new.php', 'new core file')
+        paths = ['wp-includes', 'wp-content/languages/ru_RU.po', removed, 'wp-content/languages/uk.mo']
+        commit = module.commit_paths(self.site, paths, 'Update verified core')
+        self.assertTrue(commit)
+        self.assertEqual(set(self.git('show', '--format=', '--name-only', 'HEAD').splitlines()), {
+            'wp-includes/version.php', 'wp-includes/new.php', 'wp-content/languages/ru_RU.po', removed})
+        self.assertNotIn('wp-content/languages/uk.mo', self.git('ls-files'))
+        self.assertEqual(self.git('ls-files', '--stage', 'outside.txt'), staged)
+        self.assertIn(' M .gitignore', self.git('status', '--short'))
+        self.assertIsNone(module.commit_paths(self.site, paths, 'No further changes'))
+
     def test_dirty_target_translation_requires_permission_and_prevents_commit(self):
         self.write('wp-content/languages/ru_RU.po', 'local core translation')
         head = self.git('rev-parse', 'HEAD')

@@ -147,7 +147,9 @@ translation files must be reviewed and saved separately before replacement.
 
 After permissions, health, and scope checks pass, verified replacements are
 committed even if the original component was dirty. Unrelated staged changes
-are excluded. A replacement matching HEAD needs no new commit. Verification
+are excluded. Already tracked files remain eligible for updates and deletions
+even when a current ignore rule covers them. New ignored files are not added.
+A replacement matching HEAD needs no new commit. Verification
 failure means no automatic commit; files may already have changed. There is no
 automatic rollback. The maintenance gate created by this run is removed.
 

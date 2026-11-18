@@ -576,7 +576,17 @@ def commit_paths(s, paths, message):
     try:
         old = git(s, 'rev-parse', 'HEAD').stdout.strip()
         git(s, 'read-tree', 'HEAD', index=index)
-        git(s, 'add', '-A', '--', *paths, index=index)
+        # A tracked file can now be covered by an ignore rule. Explicit add -A
+        # rejects that path. Update tracked entries separately and only add
+        # new files that Git reports as non-ignored in the temporary index.
+        tracked = git(s, 'ls-files', '--cached', '-z', '--', *paths, index=index).stdout.split('\0')
+        tracked = sorted(set(tracked) - {''})
+        if tracked:
+            git(s, '--literal-pathspecs', 'add', '-u', '--', *tracked, index=index)
+        untracked = git(s, 'ls-files', '--others', '--exclude-standard', '-z', '--', *paths, index=index).stdout.split('\0')
+        untracked = sorted(set(untracked) - {''})
+        if untracked:
+            git(s, '--literal-pathspecs', 'add', '--', *untracked, index=index)
         tree = git(s, 'write-tree', index=index).stdout.strip()
         if tree == git(s, 'rev-parse', 'HEAD^{tree}').stdout.strip():
             return None
