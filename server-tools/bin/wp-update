@@ -1058,13 +1058,27 @@ def apply(s, args):
                 if outside:
                     raise RuntimeError('Update changed paths outside the selected component: ' + ', '.join(repr(path) for path in outside))
                 stage = 'commit'
-                commit_targets = [path for path in paths if not path.startswith('wp-content/languages/')] if kind == 'core' and translation_error is not None else paths
+                commit_targets = [path for path in paths if not path.startswith('wp-content/languages/')]
                 commit = None if dirty and not verified_replacement else commit_paths(s, commit_targets, f'{"Reinstall" if reinstall else "Update"} {kind}:{name} {old} to {new}')
                 lines.append(f'PASS {kind}:{name} {old} -> {new} commit={commit or "none"}')
                 completed.append((kind, name, old, new))
+                language_targets = [path for path in paths if path.startswith('wp-content/languages/')]
+                translation_commit = None
+                if (kind != 'core' or translation_error is None) and not (dirty and not verified_replacement) and language_targets:
+                    try:
+                        stage = 'translation-commit'
+                        translation_commit = commit_paths(s, language_targets, f'Update translations:{kind}:{name}')
+                    except Exception as exc:
+                        if kind == 'core':
+                            translation_error = exc
+                        else:
+                            failed = True
+                            lines.append(f'FAIL translations:{kind}:{name}: {exc}; component commit={commit or "none"} is retained')
+                if kind != 'core' and translation_commit:
+                    lines.append(f'PASS translations:{kind}:{name} commit={translation_commit}')
                 if kind == 'core':
                     if translation_error is None:
-                        lines.append(f'PASS translations:core WPLANG={site_language or "en_US"} installed and verified')
+                        lines.append(f'PASS translations:core WPLANG={site_language or "en_US"} installed and verified commit={translation_commit or "none"}')
                     else:
                         failed = True
                         lines.append(f'FAIL translations:core: {translation_error}; verified core result reported above; translation files excluded from its commit')

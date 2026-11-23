@@ -55,18 +55,19 @@ class TranslationTests(unittest.TestCase):
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(value)
 
-    def apply(self, mutate, *, allow_dirty=False):
-        args = SimpleNamespace(scope='core', policy='minor', skip_backup_check=True,
+    def apply(self, mutate, *, allow_dirty=False, kind='core', name='core'):
+        args = SimpleNamespace(scope='core' if kind == 'core' else kind + ':' + name, policy='minor', skip_backup_check=True,
                                automatic=False, no_maintenance=False, allow_dirty_target=allow_dirty)
-        paths = ['wp-includes', *module.translation_paths(self.site, 'core', 'core')]
+        paths = ['wp-includes' if kind == 'core' else f'wp-content/{kind}s/{name}', *module.translation_paths(self.site, kind, name)]
         def wp(site, *args, **kwargs):
-            if args[:2] == ('core', 'update'):
-                self.assertEqual(args, ('core', 'update', '--version=2', '--locale=en_US'))
+            if args[:2] == (kind, 'update'):
+                if kind == 'core':
+                    self.assertEqual(args, ('core', 'update', '--version=2', '--locale=en_US'))
                 mutate()
             return SimpleNamespace(stdout='2', returncode=0)
         with patch.object(module, 'prepare_core_package', return_value=('', 'en_US')), \
              patch.object(module, 'core_language', return_value=''), \
-             patch.object(module, 'inventory', return_value=[('core', 'core', '1', '2', paths)]), \
+             patch.object(module, 'inventory', return_value=[(kind, name, '1', '2', paths)]), \
              patch.object(module, 'policy', return_value={}), patch.object(module, 'wp', side_effect=wp), \
              patch.object(module, 'report') as report, patch.object(module.subprocess, 'run', wraps=subprocess.run):
             # Avoid notifications, while keeping real Git subprocesses.
@@ -90,11 +91,43 @@ class TranslationTests(unittest.TestCase):
         failed, report = self.apply(update)
         self.assertFalse(failed, report)
         self.assertEqual(set(self.git('show', '--format=', '--name-only', 'HEAD').splitlines()), {
-            'wp-includes/version.php', 'wp-content/languages/ru_RU.po',
+            'wp-content/languages/ru_RU.po',
             'wp-content/languages/admin-ru_RU.l10n.php'})
+        self.assertEqual(self.git('show', '--format=', '--name-only', 'HEAD^').strip(), 'wp-includes/version.php')
+        self.assertIn('commit=', report)
         self.assertEqual(self.git('ls-files', '--stage', 'wp-content/languages/plugins'), index_before)
         self.assertEqual((self.root / 'wp-content/languages/plugins/akismet-ru_RU.po').read_text(), 'local patch')
         self.assertFalse((self.base / 'conf/maintenance').exists())
+
+    def test_plugin_central_translations_have_a_separate_commit(self):
+        self.write('wp-content/plugins/demo/demo.php', 'old plugin')
+        self.write('wp-content/languages/plugins/demo-uk.po', 'old pack')
+        self.git('add', '-A')
+        self.git('-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'plugin baseline')
+        def update():
+            self.write('wp-content/plugins/demo/demo.php', 'new plugin')
+            self.write('wp-content/languages/plugins/demo-uk.po', 'new pack')
+        failed, report = self.apply(update, kind='plugin', name='demo')
+        self.assertFalse(failed, report)
+        self.assertEqual(self.git('show', '--format=', '--name-only', 'HEAD').strip(), 'wp-content/languages/plugins/demo-uk.po')
+        self.assertEqual(self.git('show', '--format=', '--name-only', 'HEAD^').strip(), 'wp-content/plugins/demo/demo.php')
+
+    def test_translation_commit_failure_retains_verified_core_commit(self):
+        actual = module.commit_paths
+        def commit(site, paths, message):
+            if any(path.startswith('wp-content/languages/') for path in paths):
+                raise RuntimeError('translation commit unavailable')
+            return actual(site, paths, message)
+        def update():
+            self.write('wp-includes/version.php', 'new core')
+            self.write('wp-content/languages/ru_RU.po', 'new translation')
+        with patch.object(module, 'commit_paths', side_effect=commit):
+            failed, report = self.apply(update)
+        self.assertTrue(failed)
+        self.assertIn('PASS core:core', report)
+        self.assertIn('FAIL translations:core', report)
+        self.assertEqual(self.git('show', '--format=', '--name-only', 'HEAD').strip(), 'wp-includes/version.php')
+        self.assertIn('wp-content/languages/ru_RU.po', self.git('diff', '--name-only'))
 
     def test_commit_updates_tracked_ignored_translations_without_force_adding_new_files(self):
         self.write('.gitignore', '# original policy\n')
