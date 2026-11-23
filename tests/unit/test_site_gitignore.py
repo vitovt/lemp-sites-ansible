@@ -19,7 +19,10 @@ class SiteGitignoreTest(unittest.TestCase):
                 '.env.production': False,
                 'wp-content/uploads/2026/photo.jpg': False,
                 'wp-content/cache/wp-rocket/page.html': False,
-                'wp-content/ewww/original.jpg': False,
+                'wp-content/ewww/original.jpg': True,
+                'wp-content/ewww/gifsicle': True,
+                'wp-content/ewww/lazy/placeholder-100x100.png': False,
+                'wp-content/ewww/lazy/local.php': True,
                 'wp-content/wflogs/config.php': False,
                 'wp-content/wp-rocket-config/example.php': False,
                 'wp-content/updraft/site.zip': False,
@@ -30,6 +33,14 @@ class SiteGitignoreTest(unittest.TestCase):
                 'wp-content/object-cache.php': True,
                 'wp-content/themes/example/style.css': True,
                 'wp-includes/version.php': True,
+                'wp-content/upgrade-temp-backup/plugins/old/file.php': False,
+                'wp-content/languages/uk.mo': True,
+                'wp-content/languages/uk.l10n.php': True,
+                'wp-content/languages/plugins/demo-uk.mo': True,
+                'wp-content/plugins/demo/assets/example.zip': True,
+                'wp-content/plugins/demo/tests/schema.sql': True,
+                'backup.zip': True,
+                'backup.sql': True,
             }
             for name in paths:
                 path = root / name

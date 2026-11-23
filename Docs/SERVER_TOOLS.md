@@ -248,3 +248,25 @@ on success and does not update core, activate a locale, or alter WPLANG.
 An unknown WPLANG produces exact site commands. The `uk_UA` to `uk` suggestion is
 shown only if `uk` is available for the installed release; it is an explicit user
 migration, never an automatic alias. See [source-backed diagnosis and recovery](CORE_TRANSLATION_DIAGNOSIS.md).
+
+### Translation commits and ignore-policy audit
+
+Central packs in `wp-content/languages/` stay in Git, including `.l10n.php`.
+After component checks pass, the updater commits component code first and its
+central language packs separately. A failed language commit does not undo the
+verified component commit. The overall result remains a failure. Bundled packs
+inside a plugin or theme remain part of that release's component commit.
+
+Run `wp-site check SITE git` to list tracked ignored files and untracked ignored
+PHP-like files. It reads names only and makes no index changes. Generated cache
+or security-plugin PHP can be legitimate. Review it before accepting a baseline
+or changing ignore rules. Credential configs are excluded from the untracked
+PHP listing; accidentally tracked configs are still reported. This explicit
+audit does not replace the normal scheduled integrity checks or inspect archives.
+The initial `.gitignore` template is not copied over an existing site repository.
+
+The audit also warns about development dumps, archives, patch files, and old
+Git or database dump scripts in the webroot. Inspect the files and move obsolete
+artifacts to `/srv/sites/SITE/owner-tmp/dev-files/`. Keep database backups in the
+managed backup repository. Use a separate site commit to record tracked files
+removed from the webroot. Existing Git history still contains old copies.

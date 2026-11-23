@@ -10,7 +10,9 @@
 /wp-content/uploads/
 /wp-content/cache/
 /wp-content/upgrade/
-/wp-content/ewww/
+/wp-content/upgrade-temp-backup/
+# Ignore generated EWWW placeholders. Keep the binaries visible.
+/wp-content/ewww/lazy/placeholder-*.png
 /wp-content/wflogs/
 /wp-content/wp-rocket-config/
 /wp-content/updraft/
@@ -19,18 +21,13 @@
 /wp-content/backup-db/
 /wp-content/litespeed/
 /wp-content/debug.log
-*.log
-*.sql
-*.sql.gz
-*.sql.zst
-*.dump
-*.tar
-*.tar.gz
-*.tgz
-*.zip
-*.wpress
-*.tmp
-*.swp
-*~
+/*.log
+/*.tmp
+/*.swp
+/*~
 
+# Keep development archives and database dumps outside the webroot.
 # Plugin and theme code stays in Git. Review this file for each site.
+
+# Central languages (including .l10n.php) stay visible. Commit updates separately.
+# Data-directory PHP is audited by: wp-site check SITE git

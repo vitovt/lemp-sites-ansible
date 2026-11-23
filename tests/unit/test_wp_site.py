@@ -48,6 +48,35 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(check.call_args.kwargs, {'component': 'demo', 'details': True})
         broad.assert_not_called()
 
+    def test_git_audit_reports_tracked_ignored_and_ignored_code_without_mutation(self):
+        site = dict(base=Path('/fixture'), SITE_USER='fixture', domain='specific.example')
+        replies = [SimpleNamespace(returncode=0, stdout='wp-content/languages/uk.mo\0'),
+                   SimpleNamespace(returncode=0, stdout='wp-config.php\0wp-content/cache/evil.php\0wp-content/uploads/photo.jpg\0')]
+        with patch.object(Path, 'iterdir', return_value=[]), patch.object(helper, 'run_site', side_effect=replies) as run, \
+             patch.object(helper.sys, 'stdout', io.StringIO()) as output:
+            self.assertEqual(helper.git_audit(site), 1)
+        self.assertIn('TRACKED_IGNORED', output.getvalue())
+        self.assertIn('IGNORED_CODE', output.getvalue())
+        self.assertNotIn('IGNORED_CODE \'wp-config.php', output.getvalue())
+        self.assertIn('git rm --cached -- wp-content/languages/uk.mo', output.getvalue())
+        self.assertEqual(run.call_count, 2)
+        self.assertTrue(all('ls-files' in call.args[2] for call in run.call_args_list))
+
+    def test_git_audit_warns_about_legacy_files_even_when_ignored(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            root = base / 'htdocs'
+            root.mkdir()
+            for name in ('dump_db_changes.sh', 'mysql_options.data', 'backup.tar.bz2', 'robots.txt'):
+                (root / name).touch()
+            site = dict(base=base, SITE_USER='fixture', domain='specific.example')
+            with patch.object(helper, 'run_site', return_value=SimpleNamespace(returncode=0, stdout='')), \
+                 patch.object(helper.sys, 'stdout', io.StringIO()) as output:
+                self.assertEqual(helper.git_audit(site), 0)
+            self.assertEqual(output.getvalue().count('DEV_FILE_IN_WEBROOT'), 3)
+            self.assertNotIn('robots.txt', output.getvalue())
+            self.assertTrue((root / 'backup.tar.bz2').exists())
+
     def test_terminal_colors_follow_update_conventions(self):
         for prefix, color in [('FAIL', '31'), ('PASS', '32'), ('ACCEPTED', '32'),
                               ('UNAVAILABLE', '33'), ('Usage:', '1;36')]:
