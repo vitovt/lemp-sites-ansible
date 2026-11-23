@@ -7,16 +7,16 @@ location ~ /\.(?!well-known/) {
     deny all;
 }
 
-# No PHP in uploads or other writable dirs.
-location ~* ^/wp-content/(uploads|cache|upgrade)/.*\.(php[0-9]?|phtml|phar)$ {
+# Block direct PHP requests in data directories. Internal PHP includes still work.
+location ~* ^/wp-content/(uploads|languages|cache|upgrade|upgrade-temp-backup|ewww|wflogs|wp-rocket-config|updraft|ai1wm-backups|backups-dup-lite|backup-db|litespeed)/.*\.(php[0-9]?|phtml|phar)(/|$) {
     deny all;
 }
 
 # Files that must not be served.
-location ~* /(wp-config\.php|readme\.html|license\.txt|wp-content/debug\.log)$ {
+location ~* /(wp-config(?:-local)?\.php|readme\.html|license\.txt|wp-content/debug\.log)$ {
     deny all;
 }
-location ~* \.(sql|bak|old|orig|swp|log|ini|sh|tar|gz|zip)$ {
+location ~* \.(sql|dump|bak|old|orig|swp|log|ini|sh|tar|gz|tgz|bz2|xz|zst|zip|wpress|tmp|key|pem)$ {
     deny all;
 }
 
