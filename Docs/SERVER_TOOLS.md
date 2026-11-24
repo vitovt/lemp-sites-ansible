@@ -205,18 +205,18 @@ the original error. Core failures include site-specific inspection instructions;
 files or the database may already have changed. Diagnostic collection does not
 retry updates, bypass checks, or roll back files or the database.
 
-### Localized core package availability
+### Core package and site language
 
 Before a core update, the updater reads site `WPLANG` and checks the exact HTTPS
-release URL that WP-CLI constructs for the selected version and locale. `PACKAGE`
-prints version, package locale, site language, and URL. For HTTP 404/410 on a
-localized package, it checks the same version's `en_US` package and explicitly
-logs the fallback. Network/TLS errors, 403, 429, 5xx, or unsupported HEAD requests
-stop the update instead of silently changing package locale. No `--force` or
-`--insecure` is added. A successful HEAD is a preflight, not a guarantee that the
-subsequent download succeeds; failures retain the stage and private diagnostics.
+release URL for the selected version's standard `en_US` archive. WordPress can
+copy bundled plugin and theme translations from localized archives even when
+installation of bundled plugins and themes is disabled. The standard archive
+keeps those translations out of the core update. `PACKAGE` prints the version,
+package locale, site language, and URL. A failed preflight stops before invoking
+the upgrade. A successful HEAD checks availability at that moment. Download
+failures still report the failing stage and private diagnostics.
 
-The chosen locale is passed explicitly to both core update and checksum
+The `en_US` locale is passed explicitly to both core update and checksum
 verification. The updater installs the site's translation without `--activate`,
 updates installed core translations, and verifies that `WPLANG` is unchanged.
 A translation failure produces a separate FAIL and excludes translation files

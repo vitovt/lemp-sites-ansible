@@ -796,14 +796,12 @@ def translations_only(s, args):
     return failed
 
 
-def core_package_url(version, locale):
+def core_package_url(version):
     if not re.fullmatch(r'[0-9]+(?:\.[0-9]+){1,2}', version):
         raise RuntimeError('Invalid target core version')
     if version.count('.') > 1 and version.endswith('.0'):
         version = version[:-2]
-    prefix = '' if locale == 'en_US' else locale[:2] + '.'
-    suffix = '' if locale == 'en_US' else '-' + locale
-    return f'https://{prefix}wordpress.org/wordpress-{version}{suffix}.zip'
+    return f'https://wordpress.org/wordpress-{version}.zip'
 
 
 def probe_core_package(s, url):
@@ -819,24 +817,16 @@ def probe_core_package(s, url):
 
 def prepare_core_package(s, version, lines):
     language = core_language(s)
-    locale = language or 'en_US'
-    url = core_package_url(version, locale)
+    # WordPress copies the language tree of localized archives independently
+    # of CORE_UPGRADE_SKIP_NEW_BUNDLED. Fetch core translations separately.
+    url = core_package_url(version)
     response = probe_core_package(s, url)
     status = response['status']
     if status != 200:
         reason = redact_diagnostic(str(response.get('error', '')))[:300]
-        lines.append(f'WARNING core package unavailable: locale={locale} HTTP={status} URL={url} reason={reason}')
-        # A network/TLS/server failure is not evidence of a missing translation.
-        if locale == 'en_US' or status not in (404, 410):
-            raise RuntimeError(f'Core package preflight failed: HTTP={status} URL={url}; inspect network/TLS/server availability; no update was started')
-        locale = 'en_US'
-        url = core_package_url(version, locale)
-        response = probe_core_package(s, url)
-        if response['status'] != 200:
-            raise RuntimeError(f'Fallback core package unavailable: HTTP={response["status"]} URL={url} reason={redact_diagnostic(str(response.get("error", "")))[:300]}; no update was started')
-        lines.append(f'WARNING Using en_US core package for {version}; site WPLANG remains {language}')
-    lines.append(f'PACKAGE core version={version} locale={locale} HTTP=200 site_language={language or "en_US (empty WPLANG)"} URL={url}')
-    return language, locale
+        raise RuntimeError(f'Core package preflight failed: locale=en_US HTTP={status} URL={url} reason={reason}; no update was started')
+    lines.append(f'PACKAGE core version={version} locale=en_US HTTP=200 site_language={language or "en_US (empty WPLANG)"} URL={url}')
+    return language, 'en_US'
 
 
 def component_hints(s, kind, name, action='apply'):
@@ -1099,6 +1089,9 @@ def apply(s, args):
                         lines.append('WARNING Could not save subprocess diagnostics; check the site logs directory permissions and free space')
                 if kind == 'core':
                     lines.append('HINT Core files or database may already have changed; no automatic rollback was performed.')
+                    if stage == 'scope-check':
+                        lines.append(f'INFO Installed core {got} passed checksums and HTTP health; no core commit was created.')
+                        lines.append('HINT Review the reported paths separately before recording the verified core changes in Git.')
                     lines.append('HINT Enter this site to inspect the installed core: ' + shlex.join(['jump-in', s['domain']]))
                     lines.append('HINT Inside that shell run: wp core version --extra; wp core verify-checksums; git status --short; git diff HEAD --stat')
                     if stage == 'update-db':
@@ -1132,7 +1125,7 @@ def apply(s, args):
     attention = [line for line in lines if line.startswith(('SKIP ', 'FAIL '))]
     lines.append(f'SUMMARY completed={len(completed)} needs_attention={len(attention)}')
     if attention:
-        lines.append('NEEDS ATTENTION (not updated):')
+        lines.append('NEEDS ATTENTION:')
         for line in attention:
             lines.append('  ' + line)
             match = re.match(r'(?:SKIP|FAIL) (plugin|theme):([a-z0-9_-]+):', line)

@@ -182,6 +182,25 @@ class TranslationTests(unittest.TestCase):
         self.assertEqual(self.git('rev-parse', 'HEAD'), head)
         self.assertFalse((self.base / 'conf/maintenance').exists())
 
+    def test_core_scope_rejects_bundled_plugin_and_theme_language_packs(self):
+        plugin_pack = 'wp-content/languages/plugins/akismet-ru_RU.po'
+        theme_pack = 'wp-content/languages/themes/twentytwentyfive-ru_RU.mo'
+        head = self.git('rev-parse', 'HEAD')
+
+        def update():
+            self.write('wp-includes/version.php', 'new core')
+            self.write(plugin_pack, 'overwritten by localized core archive')
+            self.write(theme_pack, 'added by localized core archive')
+
+        failed, report = self.apply(update)
+        self.assertTrue(failed)
+        self.assertIn('stage=scope-check', report)
+        self.assertIn(repr(plugin_pack), report)
+        self.assertIn(repr(theme_pack), report)
+        self.assertIn('Installed core 2 passed checksums and HTTP health; no core commit was created.', report)
+        self.assertEqual(self.git('rev-parse', 'HEAD'), head)
+        self.assertEqual(self.git('diff', '--cached', '--name-only'), '')
+
     def test_language_paths_are_limited_to_component_and_pack_formats(self):
         paths = ['wp-content/languages/admin-network-de_DE_formal.mo',
                  'wp-content/languages/continents-cities-fr_FR.po',

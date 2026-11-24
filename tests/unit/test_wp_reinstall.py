@@ -126,7 +126,7 @@ class ReplacementTests(unittest.TestCase):
                  patch.object(updater.subprocess, 'run'):
                 self.assertTrue(updater.apply({'base': base, 'domain': 'allourworld.info'}, args))
             wp.assert_not_called()
-            summary = '\n'.join(reports[reports.index('NEEDS ATTENTION (not updated):'):])
+            summary = '\n'.join(reports[reports.index('NEEDS ATTENTION:'):])
             self.assertIn('export-all-urls: target has local changes', summary)
             self.assertIn('wp-site git allourworld.info diff HEAD -- wp-content/plugins/export-all-urls', summary)
             self.assertIn('wp-update apply allourworld.info --scope plugin:export-all-urls --policy latest --allow-dirty-target', summary)

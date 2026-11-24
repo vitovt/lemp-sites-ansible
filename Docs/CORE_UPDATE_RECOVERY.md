@@ -1,8 +1,7 @@
-# Recover a Core Update Stopped by Bundled Themes
+# Recover a Core Update Stopped by Bundled Content
 
-Use this procedure when `wp-update` reports changes outside core under
-`wp-content/themes/twenty*/` and the matching theme language paths.
-Do not accept other paths without investigating them.
+Use this procedure when `wp-update` reports changes outside core involving
+bundled themes or bundled plugin and theme language packs.
 
 ## Prevent another bundled-theme installation
 
@@ -20,6 +19,16 @@ Raw `wp core update` calls outside `wp-update` do not inherit this policy.
 The outside-path guard remains enabled. Do not permit the whole theme tree
 as part of a core commit.
 
+WordPress handles the language directory of a localized archive separately
+from new bundled plugins and themes. Managed updates use the standard
+`en_US` package and obtain core translations separately, preserving `WPLANG`.
+If a previous localized update installed the core but stopped on language
+paths, verify it with the package locale reported in that run's `PACKAGE`
+line. Compare the changed plugin and theme packs with the pre-update backup and
+the intended versions of those components. Review the tracked replacements
+and newly added packs individually before restoring, moving or committing any
+of them.
+
 References: [WordPress core upgrade](https://developer.wordpress.org/reference/classes/core_upgrader/upgrade/),
 [WP-CLI core update](https://developer.wordpress.org/cli/commands/core/update/).
 
@@ -30,8 +39,8 @@ References: [WordPress core upgrade](https://developer.wordpress.org/reference/c
 
 ```sh
 jump-in example.com
-wp core version
-wp core verify-checksums
+wp core version --extra
+wp core verify-checksums --version=VERSION --locale=PACKAGE_LOCALE
 wp theme list --fields=name,status,version
 wp option get template
 wp option get stylesheet
@@ -39,6 +48,8 @@ git status --short
 exit
 ```
 
+Replace `VERSION` and `PACKAGE_LOCALE` with the installed version and package
+locale shown by `wp core version --extra`.
 Core checksums do not verify extra theme files or prove application compatibility.
 Do not repeat the updater merely to create a missing commit. An update can have
 changed core and the database before the final scope check stopped it.
@@ -85,9 +96,6 @@ git add -- wp-admin/ wp-includes/
 - [ ] Use `git status --short` to identify changed root core files. Add those
   files by exact name. Do not add `wp-config.php`, custom root PHP, or a wildcard
   such as `*.php`.
-- [ ] Review changed core language files in `wp-content/languages/`. Add only
-  the exact core language paths. Plugin and theme language packs belong in
-  separate commits. Do not stage the entire languages directory.
 - [ ] Review the complete staged diff, then record the actual version:
 
 ```sh
@@ -98,6 +106,10 @@ git commit -m "fix(core): update WordPress to VERSION" \
 ```
 
 Replace `VERSION` with the output of `wp core version`.
+
+- [ ] Review changed core language files directly under `wp-content/languages/`.
+  Stage only reviewed core packs and commit them separately. Check the plugin
+  and theme packs independently before deciding what to keep or restore.
 
 ## Resolve the added themes
 
