@@ -46,6 +46,10 @@ def hint(tool, reason='', *, stream=None):
         print('HINT ' + line, file=output)
 
 
+class ReportedStatus(int):
+    """A command already explained this exit status to the operator."""
+
+
 def run_cli(tool, callback, *, failure_code=1):
     """Preserve exit codes; add guidance to failures, never to cancellation."""
     try:
@@ -64,7 +68,7 @@ def run_cli(tool, callback, *, failure_code=1):
         print('FAIL ' + tool + ': ' + detail, file=sys.stderr)
         hint(tool, str(exc))
         return failure_code
-    if result == 130:
+    if isinstance(result, ReportedStatus) or result == 130:
         return result
     if result:
         print(f'FAIL {tool}: command returned exit code {result}.', file=sys.stderr)

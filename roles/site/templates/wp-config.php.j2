@@ -29,6 +29,8 @@ define( 'WP_REDIS_SCHEME', 'unix' );
 define( 'WP_REDIS_PATH', '{{ valkey_socket | default('/run/valkey/valkey-server.sock') }}' );
 define( 'WP_REDIS_PREFIX', '{{ site_cfg.user }}:' );
 define( 'WP_REDIS_USERNAME', '{{ site_cfg.user }}' );
+// wp-update updates the existing object-cache.php as the site owner.
+define( 'WP_REDIS_DISABLE_DROPIN_AUTOUPDATE', true );
 // The plugin reads ACL credentials as [user, password] from WP_REDIS_PASSWORD.
 define( 'WP_REDIS_PASSWORD', [ WP_REDIS_USERNAME, '{{ site_valkey_pass }}' ] );
 // Shared instance: FLUSHDB is denied; flush only this site's prefix.

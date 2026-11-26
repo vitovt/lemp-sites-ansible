@@ -27,6 +27,7 @@ Examples:
   wp-site git example.com status --short
   wp-site check example.com plugins example-plugin
   wp-site check example.com git
+  wp-site check example.com drop-ins
   wp-site policy example.com
   wp-site policy hold example.com example-plugin --reason "Local patch"
   wp-site policy unhold example.com example-plugin
@@ -312,7 +313,7 @@ def parse(argv):
     git_parser.add_argument('git_args', nargs=argparse.REMAINDER)
     check_parser = subs.add_parser('check')
     check_parser.add_argument('site', nargs='?')
-    check_parser.add_argument('area', nargs='?', choices=['plugins', 'git'])
+    check_parser.add_argument('area', nargs='?', choices=['plugins', 'git', 'drop-ins'])
     check_parser.add_argument('component', nargs='?')
     pol = subs.add_parser('policy')
     pol.add_argument('action', nargs='?', choices=['menu', 'show', 'hold', 'unhold', 'checksums', 'allow-file', 'remove-file'])
@@ -343,6 +344,23 @@ def parse(argv):
         authorized(s)
         if args.area == 'git':
             return git_audit(s)
+        if args.area == 'drop-ins':
+            if args.component:
+                raise ValueError('check drop-ins accepts only one site')
+            from wp_dropins import audit
+
+            def git_read(*git_args):
+                result = run_site(s, s['SITE_USER'], ['env', 'GIT_OPTIONAL_LOCKS=0',
+                                  'git', '-C', s['base'] / 'htdocs', *git_args], capture=True)
+                if result.returncode:
+                    raise RuntimeError('Drop-in Git audit failed; inspect the repository baseline')
+                return result
+
+            lines, attention = audit(s, git_read)
+            for line in lines:
+                print(line)
+            print('WARNING drop-ins audit: review the findings above' if attention else 'PASS drop-ins audit')
+            return ReportedStatus(int(attention))
         if args.area == 'plugins':
             if args.component and not SLUG.fullmatch(args.component):
                 raise ValueError('Invalid plugin slug')
@@ -361,7 +379,7 @@ def parse(argv):
     return 0
 
 
-from cli_diagnostics import run_cli
+from cli_diagnostics import ReportedStatus, run_cli
 
 if __name__ == '__main__':
     sys.exit(run_cli('wp-site', lambda: parse(sys.argv[1:]), failure_code=2))

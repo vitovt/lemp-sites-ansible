@@ -175,8 +175,9 @@ committed even if the original component was dirty. Unrelated staged changes
 are excluded. Already tracked files remain eligible for updates and deletions
 even when a current ignore rule covers them. New ignored files are not added.
 A replacement matching HEAD needs no new commit. Verification
-failure means no automatic commit; files may already have changed. There is no
-automatic rollback. The maintenance gate created by this run is removed.
+failure means no automatic component commit; files may already have changed.
+The managed Redis drop-in has its own rollback procedure below. The maintenance
+gate created by this run is removed.
 
 The scope check snapshots Git-visible files and Gitlink directories (submodules).
 For each Gitlink, it checks the worktree contents, including untracked and ignored
@@ -204,6 +205,62 @@ An unwritable logs directory produces an explicit warning instead of hiding
 the original error. Core failures include site-specific inspection instructions;
 files or the database may already have changed. Diagnostic collection does not
 retry updates, bypass checks, or roll back files or the database.
+
+### Redis Object Cache drop-in
+
+During a `redis-cache` update, `wp-update` verifies the installed plugin against
+the official WordPress.org package before copying its `includes/object-cache.php`
+template. It only replaces an existing `wp-content/object-cache.php` with a
+recognized Redis header, an older version, clean tracked Git bytes and an exact
+match to the official release for its version. A missing drop-in requires a
+separate, explicit cache activation. A copy with the same version but different
+contents needs review. The site owner performs the atomic replacement after
+PHP syntax validation. The file has mode `0640` and PHP-FPM has read access
+only, with write access to both the file and code directories forbidden.
+
+The replacement precedes the uncached HTTP check. If the check with the new
+drop-in fails, the updater restores the previous file and checks HTTP again
+with the new plugin. A successful check allows the plugin commit. If both checks
+fail, the updater reports the installed plugin files for manual recovery.
+On success, the plugin commit comes first and the drop-in gets its own commit.
+A drop-in commit failure restores its previous bytes, checks HTTP again and
+reports the retained plugin commit and exact retry command. The updater waits
+for the managed PHP-FPM OPcache revalidation interval before checking an atomic
+replacement. Keep timestamp validation enabled.
+
+```sh
+wp-site check example.com drop-ins
+wp-update drop-in example.com object-cache.php
+```
+
+The audit reads files and Git without loading WordPress or downloading packages.
+It reports versions, provenance markers, links, permissions, and review commands.
+Other WordPress drop-ins, including WP Rocket and Query Monitor, are inventoried.
+An untracked drop-in produces an audit warning and exit code 1. If the file
+already matches the installed template, retry reports that no replacement is
+needed and leaves it untouched without entering maintenance. Before a future
+replacement, verify the current plugin against WordPress.org, compare the
+drop-in with the verified template for its version and commit only the reviewed
+drop-in. An actual replacement uses the normal backup requirement, maintenance
+gate and uncached HTTP check.
+
+New Redis-enabled sites define `WP_REDIS_DISABLE_DROPIN_AUTOUPDATE=true` in the
+managed config template. Migrate existing sites individually after the updater
+and audit have been tested on the deployment target.
+
+```sh
+wp-update redis-config example.com --dry-run  # --check is equivalent
+wp-update redis-config example.com
+wp-site check example.com drop-ins
+```
+
+Preview checks the config layout, permissions and PHP syntax without writing.
+Apply saves a private original under the site's `owner-tmp/` directory, inserts
+the constant before the standard `wp-settings.php` bootstrap and checks uncached
+HTTP. On failure it restores the previous config. Conflicting constants and
+nonstandard bootstraps require manual review without printing config contents.
+Redis can still report an outdated drop-in in the admin dashboard. Use the
+audit and retry commands to resolve it.
 
 ### Core package and site language
 

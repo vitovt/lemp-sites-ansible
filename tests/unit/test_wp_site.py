@@ -1,3 +1,4 @@
+import contextlib
 import importlib.machinery
 import importlib.util
 import os
@@ -21,6 +22,17 @@ loader.exec_module(helper)
 
 
 class HelperTests(unittest.TestCase):
+    def test_dropin_warning_exits_one_without_a_generic_command_failure(self):
+        with patch.object(helper, 'site', return_value={'domain': 'example.com'}), \
+             patch.object(helper, 'authorized'), \
+             patch('wp_dropins.audit', return_value=(['WARNING git=untracked'], True)), \
+             contextlib.redirect_stdout(io.StringIO()) as output, \
+             contextlib.redirect_stderr(io.StringIO()) as errors:
+            status = helper.run_cli('wp-site', lambda: helper.parse(['check', 'example.com', 'drop-ins']))
+        self.assertEqual(status, 1)
+        self.assertIn('WARNING drop-ins audit', output.getvalue())
+        self.assertEqual(errors.getvalue(), '')
+
     def test_general_check_colors_streamed_monitor_output(self):
         from unittest.mock import MagicMock
         output = io.StringIO()

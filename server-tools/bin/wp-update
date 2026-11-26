@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Coordinate checked WordPress code updates on a managed hosting server."""
 import argparse
+from contextlib import nullcontext
 import hashlib
 import stat
 from datetime import datetime
@@ -26,6 +27,8 @@ Commands:
     wp-update apply example.com --scope core --policy minor
   translations SITE Verify and repair core translations without updating core.
     wp-update translations example.com
+  drop-in SITE object-cache.php  Repair the existing Redis drop-in.
+  redis-config SITE [--check|--dry-run]  Disable Redis auto-update on one site.
   reinstall SITE Reinstall one plugin/theme at its current version.
     wp-update reinstall example.com --scope plugin:akismet
   run           Automatically update all installed sites.
@@ -57,7 +60,7 @@ SAFETY = """Safety options (manual apply only):
 Without these options, apply requires today's completed site backup and a clean
 update target. Unrelated local changes are allowed and are not added to the commit.
 The hosting maintenance gate created by this run is removed on failure.
-No automatic rollback is performed."""
+Only a managed Redis drop-in replacement is rolled back automatically."""
 CHANGELOG_HELP = """Changelog (plan, apply, and run):
   --changelog brief    Show up to five releases with short notes.
   --changelog full     Show all published entries in OLD < release <= NEW.
@@ -140,6 +143,20 @@ Never updates core files, changes WPLANG, or activates another language.
 Unknown locales fail with explicit migration advice where a mapping is known.
 """
 
+MODE_HELP['drop-in'] = """Usage: wp-update drop-in SITE object-cache.php [--skip-backup-check]
+
+Repair an existing, clean, tracked Redis Object Cache drop-in. Verify the
+installed plugin and previous drop-in against WordPress.org releases.
+Requires today's backup by default. Runs uncached HTTP health and commits
+only object-cache.php. Inspect with wp-site check SITE drop-ins.
+"""
+MODE_HELP['redis-config'] = """Usage: wp-update redis-config SITE [--check|--dry-run]
+
+Disable Redis drop-in auto-update in one existing wp-config.php. Preview
+without writing with --check or --dry-run. On apply, preserve a private
+copy and restore it automatically if uncached HTTP health fails.
+"""
+
 HELP = SHORT + "\n\n" + "\n\n".join(MODE_HELP.values())
 
 
@@ -209,7 +226,7 @@ def error_hints(s, reason):
                 "Review the failure and site health before retrying."]
     if 'outside the selected component' in reason:
         return [inspect, "Review every unexpected path. Preserve evidence and compare with a trusted backup. "
-                "No automatic rollback is performed. Do not bulk-commit these files."]
+                "Unexpected paths are left for review. Do not bulk-commit these files."]
     if any(word in reason for word in ('facts', 'Invalid domain', 'Site path', 'Unknown site')):
         return [f"Check the domain and trusted facts at {base}/conf/site.env. Do not bypass ownership or symlink checks.",
                 "On the controller, review the site's inventory, run scripts/lemp SERVER doctor, "
@@ -220,6 +237,8 @@ def error_hints(s, reason):
     if 'lock' in reason.lower():
         return ["Run systemctl status wp-backup.service and ps aux to find the active operation. "
                 "Wait for it to finish, then retry. Do not delete the lock file to bypass a running task."]
+    if reason.startswith('FAIL drop-in:'):
+        return []  # Drop-in handlers already report the relevant review commands.
     return [f"Run {checks}; inspect the site update log and journalctl -t wp-update.",
             f"Check site facts in {base}/conf/site.env, tool availability, permissions, disk space, "
             "and network access. Retry only after you identify the failed step. "
@@ -608,7 +627,7 @@ def verify_untracked_source(s, kind, name, version, expected=None):
     return manifest
 
 
-def commit_paths(s, paths, message):
+def commit_paths(s, paths, message, *, exact=None):
     root = s['base'] / 'owner-tmp'
     fd, name = tempfile.mkstemp(prefix='wp-update-index-', dir=root)
     os.close(fd)
@@ -631,6 +650,11 @@ def commit_paths(s, paths, message):
         untracked = sorted(set(untracked) - {''})
         if untracked:
             git(s, '--literal-pathspecs', 'add', '--', *untracked, index=index)
+        if exact is not None:
+            from wp_dropins import git_blob
+            staged = git(s, 'rev-parse', f':{paths[0]}', index=index).stdout.strip()
+            if git_blob(exact, staged) != staged:
+                raise RuntimeError('Git staged bytes differ from the verified drop-in')
         tree = git(s, 'write-tree', index=index).stdout.strip()
         if tree == git(s, 'rev-parse', 'HEAD^{tree}').stdout.strip():
             return None
@@ -641,8 +665,18 @@ def commit_paths(s, paths, message):
                           *[f'{k}={v}' for k, v in identity.items()], 'git', '-C', s['base'] / 'htdocs',
                           'commit-tree', tree, '-p', old, '-m', message])
         new = result.stdout.strip()
-        git(s, 'update-ref', 'HEAD', new, old)
-        git(s, 'reset', '-q', 'HEAD', '--', *paths)
+        if exact is None:
+            git(s, 'update-ref', 'HEAD', new, old)
+            git(s, 'reset', '-q', 'HEAD', '--', *paths)
+        else:
+            # The managed drop-in starts clean. Update just its real index entry
+            # before publishing the commit so an index failure leaves HEAD alone.
+            git(s, 'reset', '-q', new, '--', *paths)
+            try:
+                git(s, 'update-ref', 'HEAD', new, old)
+            except Exception:
+                git(s, 'reset', '-q', 'HEAD', '--', *paths)
+                raise
         return new
     finally:
         index.unlink(missing_ok=True)
@@ -767,11 +801,7 @@ def translations_only(s, args):
         update_core_translations(s, language, lines)
         wp(s, 'core', 'verify-checksums')
         command(['/usr/local/sbin/site-fix-perms', s['domain']])
-        health = command(['curl', '--noproxy', '*', '-sk', '--max-time', '20', '-o', '/dev/null', '-w', '%{http_code}',
-            '--unix-socket', '/run/wp-hosting/health.sock', '-H', 'X-WP-Health: 1',
-            'https://' + s['domain'] + '/?wp-update-health=1']).stdout
-        if health != '200':
-            raise RuntimeError('Uncached health check failed')
+        check_health(s)
         paths = sorted(set(paths) | set(translation_paths(s, 'core', 'core')))
         after = file_state(s)
         if any(not in_scope(path, paths) for path in changed_paths(before, after)):
@@ -915,6 +945,176 @@ def verify_manifest(s, kind, name, expected):
             for key in differences[:10]))
 
 
+def check_health(s):
+    health = command(['curl', '--noproxy', '*', '-sk', '--max-time', '20', '-o', '/dev/null', '-w', '%{http_code}',
+                      '--unix-socket', '/run/wp-hosting/health.sock', '-H', 'X-WP-Health: 1',
+                      'https://' + s['domain'] + '/?wp-update-health=1']).stdout
+    if health != '200':
+        raise RuntimeError('Uncached health check failed (HTTP ' + repr(health) + ')')
+
+
+def redis_dropin_candidate(s, lines):
+    import wp_dropins as dropin
+
+    state, installed, available, git_state, issue, problems, original, template = dropin.inspect_redis(
+        s, lambda *args: git(s, *args))
+    details = f'installed={installed or "-"} template={available or "-"} git={git_state or "-"}'
+    if state == 'missing':
+        lines.append(f'INFO drop-in:object-cache.php: missing (installation requires an explicit operation); {details}')
+        return None
+    if state in ('current', 'newer') and not problems:
+        level = 'INFO' if git_state == 'clean' else 'WARNING'
+        lines.append(f'{level} drop-in:object-cache.php: {state}; no replacement needed; {details}')
+        if git_state != 'clean':
+            lines.extend(dropin.git_hints(s, git_state))
+        return None
+    if state != 'outdated' or git_state != 'clean' or problems:
+        lines.extend(dropin.git_hints(s, git_state))
+        reason = '; '.join([state, details, *([issue] if issue else []), *problems])
+        raise RuntimeError(reason)
+    return installed, available, original, template
+
+
+def prepare_redis_dropin(s, candidate, manifest, lines):
+    import wp_dropins as dropin
+
+    installed, available, original, template = candidate
+    path = dropin.REDIS_TEMPLATE.removeprefix('wp-content/plugins/redis-cache/')
+    if manifest is None:
+        main, _ = dropin.read_file(s['base'] / 'htdocs', dropin.REDIS_PLUGIN)
+        version = dropin.headers(main)[2]
+        manifest = release_manifest('plugin', 'redis-cache', version)
+        verify_manifest(s, 'plugin', 'redis-cache', manifest)
+    if hashlib.sha256(template).hexdigest() != manifest.get(path):
+        raise RuntimeError('Installed Redis drop-in template differs from the verified package')
+    source = release_manifest('plugin', 'redis-cache', installed)
+    if hashlib.sha256(original).hexdigest() != source.get(path):
+        raise RuntimeError('Existing drop-in does not match the official release for its version')
+    dropin.lint(s, template)
+    delay = dropin.opcache_delay(s)
+    lines.append(f'INFO drop-in:object-cache.php: replacing verified {installed} with {available}')
+    dropin.replace(s, dropin.REDIS_DROPIN, original, template, delay)
+    return original, template, delay
+
+
+def verify_redis_replacement(s, replacement):
+    import wp_dropins as dropin
+
+    data, info = dropin.read_file(s['base'] / 'htdocs', dropin.REDIS_DROPIN)
+    if data != replacement or not dropin.redis_version(data):
+        raise RuntimeError('Installed drop-in bytes or version did not match the verified template')
+    problems = dropin.permissions(s, dropin.REDIS_DROPIN, info)
+    if problems:
+        raise RuntimeError('; '.join(problems))
+
+
+def restore_redis_dropin(s, replacement, lines):
+    import wp_dropins as dropin
+
+    original, new, delay = replacement
+    dropin.replace(s, dropin.REDIS_DROPIN, new, original, delay)
+    lines.append('INFO Restored the previous object-cache.php')
+
+
+def commit_redis_dropin(s, replacement):
+    import wp_dropins as dropin
+
+    original, new, _ = replacement
+    verify_redis_replacement(s, new)
+    if dropin.clean_baseline(lambda *args: git(s, *args), original) != 'clean':
+        raise RuntimeError('The drop-in Git baseline changed during the update')
+    return commit_paths(s, [dropin.REDIS_DROPIN], 'fix(redis): update object cache drop-in\n\n'
+                        'Keep the installed object cache code aligned with the verified Redis plugin release.',
+                        exact=new)
+
+
+def retry_dropin(s, args):
+    import wp_dropins as dropin
+
+    lines = [f'START {s["domain"]} repair drop-in:object-cache.php']
+    marker = s['base'] / 'conf/maintenance'
+    owned_marker = False
+    replacement = None
+    try:
+        candidate = redis_dropin_candidate(s, lines)
+        if candidate:
+            if marker.exists():
+                raise RuntimeError('Site is already in maintenance')
+            if not args.skip_backup_check and not backup_today(s):
+                raise RuntimeError('No completed site backup from today')
+            before = file_state(s)
+            marker.write_text('managed Redis drop-in repair\n')
+            owned_marker = True
+            marker.chmod(0o644)
+            replacement = prepare_redis_dropin(s, candidate, None, lines)
+            verify_redis_replacement(s, replacement[1])
+            check_health(s)
+            outside = [path for path in changed_paths(before, file_state(s)) if path != dropin.REDIS_DROPIN]
+            if outside:
+                raise RuntimeError('Drop-in operation changed unrelated paths: ' + ', '.join(map(repr, outside)))
+            commit = commit_redis_dropin(s, replacement)
+            replacement = None
+            lines.append(f'PASS drop-in:object-cache.php commit={commit}')
+    except Exception as exc:
+        lines.append(f'FAIL drop-in:object-cache.php: {exc}')
+        if replacement:
+            try:
+                restore_redis_dropin(s, replacement, lines)
+                check_health(s)
+            except Exception as rollback:
+                lines.append(f'FAIL drop-in recovery: {rollback}; inspect the file and site health')
+        lines.append(dropin.audit_hint(s['domain']))
+        report(s, lines)
+        return True
+    finally:
+        if owned_marker:
+            marker.unlink(missing_ok=True)
+    lines.append('PASS')
+    report(s, lines)
+    return False
+
+
+def migrate_redis_config(s, args):
+    import wp_dropins as dropin
+
+    root = s['base'] / 'htdocs'
+    if (s['base'] / 'conf/maintenance').exists():
+        raise RuntimeError('Site is already in maintenance')
+    template, _ = dropin.read_file(root, dropin.REDIS_TEMPLATE)
+    if not dropin.redis_version(template):
+        raise RuntimeError('Expected a Redis Object Cache template with a recognized version')
+    original, info = dropin.read_file(root, dropin.CONFIG)
+    problems = dropin.permissions(s, dropin.CONFIG, info)
+    if problems:
+        raise RuntimeError('; '.join(problems))
+    replacement = dropin.config_change(s, original)
+    dropin.lint(s, replacement)
+    if replacement == original:
+        print_status('PASS Redis drop-in auto-update is already disabled')
+        return False
+    if args.dry_run:
+        print_status('PLAN Define WP_REDIS_DISABLE_DROPIN_AUTOUPDATE=true before wp-settings.php')
+        return False
+    delay = dropin.opcache_delay(s)
+    with tempfile.NamedTemporaryFile(prefix='wp-config-before-redis-', dir=s['base'] / 'owner-tmp', delete=False) as backup:
+        backup.write(original)
+        backup.flush()
+        os.fsync(backup.fileno())
+    print_status('SAVED private wp-config.php backup: ' + shlex.quote(backup.name))
+    dropin.replace(s, dropin.CONFIG, original, replacement, delay)
+    try:
+        installed, info = dropin.read_file(root, dropin.CONFIG)
+        if installed != replacement or dropin.permissions(s, dropin.CONFIG, info):
+            raise RuntimeError('Updated config failed byte or permission verification')
+        check_health(s)
+    except Exception:
+        dropin.replace(s, dropin.CONFIG, replacement, original, delay)
+        print_status('INFO Restored the original wp-config.php')
+        raise
+    print_status('PASS Disabled Redis drop-in auto-update')
+    return False
+
+
 def apply(s, args):
     lines = [f"START {s['domain']} {datetime.now().astimezone().isoformat()} scope={args.scope} policy={args.policy}"]
     failed = False
@@ -970,6 +1170,8 @@ def apply(s, args):
             else:
                 owned_marker = False
             stage = 'prepare'
+            redis_managed = kind == 'plugin' and name == 'redis-cache'
+            replacement = None
             try:
                 if owned_marker:
                     marker.chmod(0o644)
@@ -980,7 +1182,7 @@ def apply(s, args):
                     lines.append(f'VERIFIED {kind}:{name}: all files match installed release {old}; incomplete Git baseline')
                     lines.append('INFO Verified untracked release files will be included in the final update commit; no baseline commit is created')
                 verified_replacement = kind != 'core' and (dirty or reinstall)
-                manifest = release_manifest(kind, name, new) if verified_replacement else None
+                manifest = release_manifest(kind, name, new) if verified_replacement or redis_managed else None
                 if verified_replacement:
                     translations = [path for path in paths if path.startswith('wp-content/languages/')]
                     if translations and target_dirty(s, translations):
@@ -1005,12 +1207,19 @@ def apply(s, args):
                 stage = 'install' if verified_replacement else 'update'
                 wp(s, *command_args)
                 stage = 'verify-package'
-                if verified_replacement:
+                if manifest is not None:
                     verify_manifest(s, kind, name, manifest)
+                if verified_replacement and not redis_managed:
                     if wp(s, kind, 'get', name, '--field=status').stdout.strip() != previous_status:
                         raise RuntimeError('Component activation status changed; inspect it before retrying')
                 stage = 'verify-version'
-                got = wp(s, kind, 'get', name, '--field=version').stdout.strip() if kind != 'core' else wp(s, 'core', 'version').stdout.strip()
+                if redis_managed:
+                    import wp_dropins as dropin
+
+                    plugin_data, _ = dropin.read_file(s['base'] / 'htdocs', dropin.REDIS_PLUGIN)
+                    got = dropin.headers(plugin_data)[2]
+                else:
+                    got = wp(s, kind, 'get', name, '--field=version').stdout.strip() if kind != 'core' else wp(s, 'core', 'version').stdout.strip()
                 if got != new:
                     raise RuntimeError(f'{kind}:{name} expected {new}, got {got}')
                 if kind == 'core':
@@ -1028,23 +1237,51 @@ def apply(s, args):
                         translation_error = exc
                     stage = 'checksums-after-translations'
                     wp(s, 'core', 'verify-checksums', '--version=' + new, '--locale=' + package_locale)
-                elif kind == 'plugin':
+                elif kind == 'plugin' and not redis_managed:
                     stage = 'checksums'
                     verify = wp(s, 'plugin', 'verify-checksums', name, '--strict', check=False)
                     if verify.returncode:
                         raise CommandFailure('Plugin checksum verification', verify)
                 stage = 'permissions'
                 command(['/usr/local/sbin/site-fix-perms', s['domain']])
+                if redis_managed:
+                    stage = 'drop-in'
+                    try:
+                        previous = before.get(dropin.REDIS_DROPIN)
+                        if previous is not None and fingerprint(s['base'] / 'htdocs', dropin.REDIS_DROPIN) != previous[0]:
+                            raise RuntimeError('The plugin updater changed object-cache.php outside the managed replacement')
+                        candidate = redis_dropin_candidate(s, lines)
+                        if candidate:
+                            replacement = prepare_redis_dropin(s, candidate, manifest, lines)
+                    except Exception as exc:
+                        failed = True
+                        lines.append(f'FAIL drop-in:object-cache.php: {exc}; checking the plugin with the existing drop-in')
+                        lines.append(dropin.audit_hint(s['domain']))
                 stage = 'health'
-                health = command(['curl', '--noproxy', '*', '-sk', '--max-time', '20', '-o', '/dev/null', '-w', '%{http_code}',
-                    '--unix-socket', '/run/wp-hosting/health.sock', '-H', 'X-WP-Health: 1',
-                    'https://' + s['domain'] + '/?wp-update-health=1']).stdout
-                if health != '200':
-                    raise RuntimeError('Uncached health check failed')
+                try:
+                    if replacement:
+                        verify_redis_replacement(s, replacement[1])
+                    check_health(s)
+                except Exception as exc:
+                    if not replacement:
+                        raise
+                    failed = True
+                    lines.append(f'FAIL drop-in:object-cache.php: {exc}; retrying health with the previous drop-in')
+                    lines.extend((dropin.audit_hint(s['domain']), dropin.retry_hint(s['domain'])))
+                    restore_redis_dropin(s, replacement, lines)
+                    replacement = None
+                    check_health(s)
+                if redis_managed and verified_replacement:
+                    stage = 'verify-activation'
+                    if wp(s, kind, 'get', name, '--field=status').stdout.strip() != previous_status:
+                        raise RuntimeError('Component activation status changed; inspect it before retrying')
                 paths = list(dict.fromkeys([*paths, *translation_paths(s, kind, name)]))
                 stage = 'scope-check'
                 after = file_state(s)
-                outside = [path for path in changed_paths(before, after) if not in_scope(path, paths)]
+                if replacement and after[dropin.REDIS_DROPIN][1] != before[dropin.REDIS_DROPIN][1]:
+                    raise RuntimeError('The drop-in index entry changed during the update')
+                scope = [*paths, dropin.REDIS_DROPIN] if replacement else paths
+                outside = [path for path in changed_paths(before, after) if not in_scope(path, scope)]
                 if outside:
                     raise RuntimeError('Update changed paths outside the selected component: ' + ', '.join(repr(path) for path in outside))
                 stage = 'commit'
@@ -1052,6 +1289,24 @@ def apply(s, args):
                 commit = None if dirty and not verified_replacement else commit_paths(s, commit_targets, f'{"Reinstall" if reinstall else "Update"} {kind}:{name} {old} to {new}')
                 lines.append(f'PASS {kind}:{name} {old} -> {new} commit={commit or "none"}')
                 completed.append((kind, name, old, new))
+                if replacement:
+                    stage = 'drop-in-commit'
+                    try:
+                        dropin_commit = commit_redis_dropin(s, replacement)
+                    except Exception as exc:
+                        failed = True
+                        lines.append(f'FAIL drop-in:object-cache.php: {exc}; plugin commit={commit or "none"} is retained')
+                        lines.extend((dropin.audit_hint(s['domain']), dropin.retry_hint(s['domain'])))
+                        restore_redis_dropin(s, replacement, lines)
+                        replacement = None
+                        try:
+                            check_health(s)
+                        except Exception as health_error:
+                            lines.append(f'FAIL site-health: {health_error} after restoring the previous drop-in; plugin commit={commit or "none"} is retained')
+                            break
+                    else:
+                        replacement = None
+                        lines.append(f'PASS drop-in:object-cache.php commit={dropin_commit}')
                 language_targets = [path for path in paths if path.startswith('wp-content/languages/')]
                 translation_commit = None
                 if (kind != 'core' or translation_error is None) and not (dirty and not verified_replacement) and language_targets:
@@ -1081,6 +1336,11 @@ def apply(s, args):
                         translation_retry(s, lines)
             except Exception as exc:
                 lines.append(f'FAIL {kind}:{name}: stage={stage}: {exc}')
+                if replacement:
+                    try:
+                        restore_redis_dropin(s, replacement, lines)
+                    except Exception as rollback:
+                        lines.append(f'FAIL drop-in recovery: {rollback}; inspect the file and site health')
                 if isinstance(exc, CommandFailure):
                     try:
                         diagnostic_path = save_failure_diagnostic(s, kind, name, stage, exc)
@@ -1097,7 +1357,11 @@ def apply(s, args):
                     if stage == 'update-db':
                         lines.append('HINT Failed command was wp core update-db. Review the private diagnostic before retrying this database-changing command.')
                 if kind != 'core':
-                    lines.append(f'HINT No baseline commit was created. Review the SAVED archive, if listed; no automatic rollback was performed.')
+                    if (kind, name, old, new) not in completed:
+                        if redis_managed:
+                            lines.append('HINT No plugin commit was reported. The new plugin files may already be installed. Review the SAVED archive if listed.')
+                        else:
+                            lines.append('HINT No baseline commit was created. Review the SAVED archive, if listed; no automatic rollback was performed.')
                     try:
                         current = wp(s, kind, 'get', name, '--field=version', check=False)
                         if current.returncode == 0:
@@ -1151,8 +1415,10 @@ def main(argv):
         print_help_text(MODE_HELP[mode] if mode else HELP)
         return 0
     parser = HelpParser(add_help=False)
-    parser.add_argument('action', choices=['plan', 'apply', 'reinstall', 'translations', 'run'])
+    parser.add_argument('action', choices=['plan', 'apply', 'reinstall', 'translations', 'drop-in', 'redis-config', 'run'])
     parser.add_argument('domain', nargs='?')
+    parser.add_argument('dropin', nargs='?')
+    parser.add_argument('--check', '--dry-run', dest='dry_run', action='store_true')
     parser.add_argument('--scope')
     parser.add_argument('--policy', choices=['minor', 'latest'])
     parser.add_argument('--changelog', choices=['full', 'brief', 'none'], default='none')
@@ -1163,6 +1429,17 @@ def main(argv):
     parser.add_argument('--allow-untracked-release-files', action='store_true')
     parser.add_argument('--no-maintenance', action='store_true')
     args = parser.parse_args(argv)
+    if args.action == 'drop-in' and args.dropin != 'object-cache.php':
+        parser.error('drop-in requires SITE object-cache.php')
+    if args.dropin and args.action != 'drop-in':
+        parser.error('unexpected positional argument')
+    if args.dry_run and args.action != 'redis-config':
+        parser.error('--check and --dry-run are for redis-config only')
+    if args.action in ('drop-in', 'redis-config') and (
+            args.scope or args.policy or args.automatic or args.all_sites or args.allow_dirty_target
+            or args.no_maintenance or args.changelog != 'none'
+            or (args.action == 'redis-config' and args.skip_backup_check)):
+        parser.error('Use wp-update ' + args.action + ' --help for accepted options')
     if args.allow_untracked_release_files and (args.action != 'apply' or not args.scope or
             not re.fullmatch(r'(plugin|theme):[a-z0-9][a-z0-9_-]*', args.scope) or
             args.automatic or args.all_sites or args.allow_dirty_target):
@@ -1218,8 +1495,9 @@ def main(argv):
     failed = False
     for domain in domains:
         try:
-            with operation_lock():
-                operation = translations_only if args.action == 'translations' else apply
+            with nullcontext() if args.dry_run else operation_lock():
+                operation = {'translations': translations_only, 'drop-in': retry_dropin,
+                             'redis-config': migrate_redis_config}.get(args.action, apply)
                 failed = operation(site(domain), args) or failed
         except Exception as exc:
             for line in diagnostic({'domain': domain, 'base': Path('/srv/sites') / domain}, f'FAIL {domain}: {exc}'):
